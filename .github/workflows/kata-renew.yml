@@ -33,6 +33,13 @@ jobs:
         run: |
           pip install -r requirements.txt
           python -m patchright install --with-deps chromium
+          # Python 版 patchright 自带 Chromium 较旧；额外安装 Node 版 patchright 的新版 Chrome for Testing
+          mkdir -p /tmp/pr-new && cd /tmp/pr-new && npm init -y >/dev/null 2>&1
+          npm i patchright@1.66.1 >/dev/null 2>&1 && npx patchright install chromium 2>&1 | tail -2 || true
+          cd "$GITHUB_WORKSPACE"
+          NEW_CHROME=$(ls -d "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome 2>/dev/null | sort -V | tail -1)
+          echo "CHROMIUM_PATH=$NEW_CHROME" >> "$GITHUB_ENV"
+          "$NEW_CHROME" --version || true
           sudo apt-get update -qq
           sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 \
             libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \

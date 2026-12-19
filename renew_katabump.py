@@ -64,8 +64,16 @@ class BrowserSession:
         kwargs = dict(headless=HEADLESS)
         if PROXY_SERVER:
             kwargs['proxy'] = {'server': PROXY_SERVER}
+        # 可选：指定更新的 Chrome for Testing（CHROMIUM_PATH），否则用 Patchright 自带 Chromium
+        exe = os.getenv('CHROMIUM_PATH', '')
+        if exe and os.path.exists(exe):
+            kwargs['executable_path'] = exe
         try:
             self.browser = self.pw.chromium.launch(**kwargs)
+            try:
+                logger.info(f"🧭 浏览器版本: {self.browser.version}")
+            except Exception:
+                pass
         except Exception as e:
             # 没装 patchright 自带 Chromium 时退回系统 Chrome
             logger.warning(f"⚠️ 启动自带 Chromium 失败，改用系统 Chrome: {str(e)[:120]}")
@@ -186,7 +194,9 @@ class KataBumpRenew:
             except Exception:
                 box = None
         if not box:
+            logger.warning(f"⚠️ {self.masked} 找不到 Turnstile 位置")
             return False
+        logger.info(f"📐 {self.masked} Turnstile 位置: x={box['x']:.0f} y={box['y']:.0f} w={box['width']:.0f} h={box['height']:.0f}")
         x = box['x'] + 30 + random.uniform(-3, 3)
         y = box['y'] + box['height'] / 2 + random.uniform(-3, 3)
         self.page.mouse.move(x - 40, y - 20, steps=8)

@@ -12,7 +12,7 @@ on:
 
 jobs:
   renew:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     timeout-minutes: 30
 
     env:
@@ -24,51 +24,25 @@ jobs:
       - name: 📥 Checkout
         uses: actions/checkout@v4
 
-      - name: 🐍 Setup Python
-        uses: actions/setup-python@v5
+      - name: 🟢 Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          python-version: '3.11'
+          node-version: '22'
 
       - name: 📦 Install dependencies
         run: |
-          pip install -r requirements.txt
-          python -m patchright install --with-deps chromium
-          # Python 版 patchright 自带 Chromium 较旧；额外安装 Node 版 patchright 的新版 Chrome for Testing
-          mkdir -p /tmp/pr-new && cd /tmp/pr-new && npm init -y >/dev/null 2>&1
-          npm i patchright@1.66.1 >/dev/null 2>&1 && npx patchright install chromium 2>&1 | tail -2 || true
-          cd "$GITHUB_WORKSPACE"
-          NEW_CHROME=$(ls -d "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome 2>/dev/null | sort -V | tail -1)
-          echo "CHROMIUM_PATH=$NEW_CHROME" >> "$GITHUB_ENV"
-          "$NEW_CHROME" --version || true
+          npm install --no-audit --no-fund
+          npx patchright install --with-deps chromium
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb libnss3 libatk1.0-0 libatk-bridge2.0-0 \
-            libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
-            libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2
-
-      - name: 🔍 Get Chrome version
-        id: get_version
-        run: |
-          CHROME_VERSION=$(chromium-browser --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
-          if [ -z "$CHROME_VERSION" ]; then
-            CHROME_VERSION=$(google-chrome --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
-          fi
-          : "${CHROME_VERSION:=136}"
-          echo "Detected: $CHROME_VERSION"
-          echo "CHROME_VERSION=$CHROME_VERSION" >> $GITHUB_ENV
-
-      - name: 🖥️ Start Xvfb
-        run: Xvfb :99 -ac &
+          sudo apt-get install -y xvfb
 
       - name: ⏳ Random delay
         run: sleep $((RANDOM % 60))
 
       - name: 🚀 Run Renew
         env:
-          DISPLAY: ':99'
-          TS_DEBUG: '1'
           HEADLESS: 'false'
-          CHROME_VERSION: ${{ env.CHROME_VERSION }}
-        run: python renew_katabump.py
+        run: xvfb-run -a node renew_katabump.mjs
 
       - name: 📸 Upload screenshots
         if: always()

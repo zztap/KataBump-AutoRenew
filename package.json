@@ -1,0 +1,8 @@
+{
+  "name": "katabump-auto-renew",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "patchright": "1.66.1"
+  }
+}

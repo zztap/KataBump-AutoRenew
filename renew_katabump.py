@@ -204,7 +204,31 @@ class KataBumpRenew:
         self.page.mouse.move(x, y, steps=6)
         sleep_ms(random.randint(80, 200))
         self.page.mouse.click(x, y)
+        if os.getenv('TS_DEBUG') == '1':
+            self._ts_debug_after_click(x, y)
         return True
+
+    def _ts_debug_after_click(self, x, y):
+        """诊断：点击后截图 + 记录点击处元素 / iframe / frame 信息（不记录任何账号信息）"""
+        try:
+            sleep_ms(2500)
+            info = self.page.evaluate(
+                """([x, y]) => {
+                  const e = document.elementFromPoint(x, y);
+                  const fr = [...document.querySelectorAll('iframe')].map(f => { const b = f.getBoundingClientRect();
+                    return {tag: f.tagName, src: (f.getAttribute('src') || '').slice(0, 60), title: f.title, x: b.x, y: b.y, w: b.width, h: b.height}; });
+                  const c = document.querySelector('.cf-turnstile');
+                  return {at: e ? (e.tagName + '.' + (e.className || '') + '#' + (e.id || '')) : null,
+                          iframes: fr, containerHTML: c ? c.innerHTML.slice(0, 200) : null,
+                          active: document.activeElement ? document.activeElement.tagName : null,
+                          dpr: window.devicePixelRatio, inner: [window.innerWidth, window.innerHeight], outer: [window.outerWidth, window.outerHeight]};
+                }""", [x, y])
+            frames = [f.url[:70] for f in self.page.frames]
+            logger.info(f"🧪 点击后诊断 click=({x:.0f},{y:.0f}) info={json.dumps(info, ensure_ascii=False)[:600]} frames={frames}")
+            self._dbg_n = getattr(self, '_dbg_n', 0) + 1
+            self.page.screenshot(path=f"error-debug-click{self._dbg_n}.png")
+        except Exception as e:
+            logger.warning(f"诊断失败: {str(e)[:150]}")
 
     def _handle_turnstile(self, context=""):
         """Cloudflare Turnstile — 先等自动通过，不行再点击，失败则刷新重试"""

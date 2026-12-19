@@ -65,6 +65,7 @@ jobs:
       - name: 🚀 Run Renew
         env:
           DISPLAY: ':99'
+          TS_DEBUG: '1'
           HEADLESS: 'false'
           CHROME_VERSION: ${{ env.CHROME_VERSION }}
         run: python renew_katabump.py

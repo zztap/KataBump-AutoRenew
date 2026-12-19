@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
 """
-KataBump 自动续期脚本 (基于 undetected-chromedriver)
+KataBump 自动续期脚本 (基于 Patchright)
 
-参考: peiqzh/Auto-Renew-Katabump + liveqte/Auto-Renew-Katabump
-核心: uc 绕过 Turnstile + Xvfb 有头模式 + Altcha 弹窗验证
+参考: peiqzh/Auto-Renew-Katabump + liveqte/Auto-Renew-Katabump + vtew/katabump
+核心: Patchright (修补版 Playwright) 有头模式 + Xvfb 绕过登录页 Turnstile + Altcha 弹窗验证
+
+2026-12-19 修复说明:
+- 2026-12-18 起 undetected-chromedriver 打开登录页时 Turnstile 直接显示
+  "Verification failed"，偏移点击后也拿不到 token（多家同类项目同期失败）。
+  改用 Patchright 启动 Chromium，Turnstile 会自动通过（无需点击）。
+- 失败时先截图再关闭浏览器，保证 error-*.png 能被上传。
 
 流程:
-1. uc.Chrome (HEADLESS=false + Xvfb) → 不被 Turnstile 检测
-2. 填表 + ActionChains 偏移点击 Turnstile
+1. Patchright Chromium (HEADLESS=false + Xvfb) → 打开登录页
+2. 填表 → 等待 Turnstile token（必要时点击验证框 / 刷新重试）→ 提交登录
 3. 点击 See → 检查到期日 → Renew → Altcha checkbox → 提交
 4. TG 通知结果
 """
 
-import os, sys, time, logging, random, re, json, subprocess
+import os, sys, time, logging, random, re, json
 from datetime import datetime, timezone, timedelta
 
 import requests
-import undetected_chromedriver as uc
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.common.action_chains import ActionChains
-from selenium.common.exceptions import TimeoutException, WebDriverException
+from patchright.sync_api import sync_playwright
 
 # ===================== 配置 =====================
 HEADLESS = os.getenv('HEADLESS', 'false').lower() == 'true'
@@ -30,27 +30,16 @@ ACCOUNTS_ENV = os.getenv('ACCOUNTS', os.getenv('USERS_JSON', ''))
 PROXY_SERVER = os.getenv('HTTP_PROXY', '')
 TG_BOT_TOKEN = os.getenv('TG_BOT_TOKEN', os.getenv('BOT_TOKEN', ''))
 TG_CHAT_ID = os.getenv('TG_CHAT_ID', os.getenv('CHAT_ID', ''))
+LOGIN_URL = "https://dashboard.katabump.com/auth/login"
+TURNSTILE_INPUT = 'input[name="cf-turnstile-response"]'
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# ===================== 工具 =====================
-def rand_int(a, b): return random.randint(a, b)
-def sleep_ms(ms): time.sleep(ms / 1000)
-def human_delay(): sleep_ms(7000 + random.random() * 5000)
 
-def human_type(driver, selector, text):
-    try:
-        el = WebDriverWait(driver, 15).until(
-            EC.visibility_of_element_located((By.CSS_SELECTOR, selector)))
-        el.clear()
-        for ch in text:
-            el.send_keys(ch)
-            sleep_ms(rand_int(50, 150))
-        return True
-    except Exception as e:
-        logger.warning(f"打字失败: {e}")
-        return False
+# ===================== 工具 =====================
+def sleep_ms(ms): time.sleep(ms / 1000)
+
 
 def mask_email(email):
     try:
@@ -60,6 +49,47 @@ def mask_email(email):
         return f"{email[0]}***"
     except:
         return "User"
+
+
+class BrowserSession:
+    """一个账号一次尝试对应一个浏览器实例"""
+
+    def __init__(self, pw):
+        self.pw = pw
+        self.browser = None
+        self.context = None
+        self.page = None
+
+    def start(self):
+        kwargs = dict(headless=HEADLESS)
+        if PROXY_SERVER:
+            kwargs['proxy'] = {'server': PROXY_SERVER}
+        try:
+            self.browser = self.pw.chromium.launch(**kwargs)
+        except Exception as e:
+            # 没装 patchright 自带 Chromium 时退回系统 Chrome
+            logger.warning(f"⚠️ 启动自带 Chromium 失败，改用系统 Chrome: {str(e)[:120]}")
+            self.browser = self.pw.chromium.launch(channel='chrome', **kwargs)
+        self.context = self.browser.new_context(viewport={'width': 1280, 'height': 720})
+        self.page = self.context.new_page()
+        self.page.set_default_timeout(30000)
+        return self
+
+    def alive(self):
+        try:
+            return self.browser is not None and self.browser.is_connected()
+        except Exception:
+            return False
+
+    def close(self):
+        for obj in (self.context, self.browser):
+            try:
+                if obj:
+                    obj.close()
+            except Exception:
+                pass
+        self.browser = self.context = self.page = None
+
 
 # ===================== TG 通知 =====================
 def send_tg(text, photo_path=None):
@@ -81,147 +111,210 @@ def send_tg(text, photo_path=None):
     except Exception as e:
         logger.warning(f"TG 发送失败: {e}")
 
+
 # ===================== 核心 =====================
 class KataBumpRenew:
-    def __init__(self, user, password):
+    def __init__(self, pw, user, password):
+        self.pw = pw
         self.user = user
         self.password = password
         self.masked = mask_email(user)
-        self.driver = None
+        self.session = None
         self.screenshot_path = None
 
+    @property
+    def page(self):
+        return self.session.page if self.session else None
+
     def setup_driver(self):
-        """每次调用都创建新的 Options (uc 不允许重用)"""
-        opts = Options()
-        if HEADLESS:
-            opts.add_argument('--headless')
-        opts.add_argument('--no-sandbox')
-        opts.add_argument('--disable-dev-shm-usage')
-        opts.add_argument('--disable-blink-features=AutomationControlled')
-        opts.add_argument('--remote-debugging-port=9222')
-        if PROXY_SERVER:
-            opts.add_argument(f'--proxy-server={PROXY_SERVER}')
+        logger.info("🛠️ 浏览器初始化 - Patchright Chromium")
+        self.session = BrowserSession(self.pw).start()
 
-        v_env = os.getenv('CHROME_VERSION', '')
-        v_main = int(v_env) if v_env.isdigit() else None
-        logger.info(f"🛠️ 驱动初始化 - 版本: {v_main or '自动'}")
+    def close_driver(self):
+        if self.session:
+            self.session.close()
+        self.session = None
 
-        for v in [v_main, None]:
+    # ---------- 页面小工具 ----------
+    def _visible_text(self, selector):
+        try:
+            loc = self.page.locator(selector)
+            out = []
+            for i in range(loc.count()):
+                el = loc.nth(i)
+                if el.is_visible():
+                    t = el.inner_text().strip()
+                    if t:
+                        out.append(t)
+            return " | ".join(out)
+        except Exception:
+            return ""
+
+    def _human_type(self, selector, text):
+        try:
+            el = self.page.locator(selector).first
+            el.wait_for(state='visible', timeout=15000)
+            el.fill('')
+            for ch in text:
+                el.press_sequentially(ch)
+                sleep_ms(random.randint(50, 150))
+            return True
+        except Exception as e:
+            logger.warning(f"打字失败: {str(e)[:120]}")
+            return False
+
+    def _turnstile_token_len(self):
+        try:
+            return self.page.evaluate(
+                """() => { const e = document.querySelector('input[name="cf-turnstile-response"]');
+                           return e ? (e.value || '').length : -1; }""")
+        except Exception:
+            return -1
+
+    def _click_turnstile(self):
+        """交互式验证框：点击 Turnstile 左侧的复选框位置"""
+        box = None
+        try:
+            fl = self.page.locator('iframe[src*="challenges.cloudflare.com"]')
+            if fl.count():
+                box = fl.first.bounding_box(timeout=3000)
+        except Exception:
+            box = None
+        if not box:
             try:
-                self.driver = uc.Chrome(options=opts, headless=HEADLESS,
-                                        version_main=v, use_subprocess=True)
-                self.driver.set_window_size(1280, 720)
-                return
-            except Exception as e:
-                if self.driver:
-                    try: self.driver.quit()
-                    except: pass
-                    self.driver = None
-                # uc 不允许重用 Options，重试时创建新的
-                opts = Options()
-                if HEADLESS:
-                    opts.add_argument('--headless')
-                opts.add_argument('--no-sandbox')
-                opts.add_argument('--disable-dev-shm-usage')
-                opts.add_argument('--disable-blink-features=AutomationControlled')
-                opts.add_argument('--remote-debugging-port=9222')
-                if PROXY_SERVER:
-                    opts.add_argument(f'--proxy-server={PROXY_SERVER}')
-                if v is None:
-                    raise
+                box = self.page.locator('.cf-turnstile').first.bounding_box(timeout=3000)
+            except Exception:
+                box = None
+        if not box:
+            return False
+        x = box['x'] + 30 + random.uniform(-3, 3)
+        y = box['y'] + box['height'] / 2 + random.uniform(-3, 3)
+        self.page.mouse.move(x - 40, y - 20, steps=8)
+        sleep_ms(random.randint(200, 500))
+        self.page.mouse.move(x, y, steps=6)
+        sleep_ms(random.randint(80, 200))
+        self.page.mouse.click(x, y)
+        return True
 
     def _handle_turnstile(self, context=""):
-        """Cloudflare Turnstile — ActionChains 偏移点击"""
+        """Cloudflare Turnstile — 先等自动通过，不行再点击，失败则刷新重试"""
         try:
-            container = WebDriverWait(self.driver, 15).until(
-                EC.presence_of_element_located((By.CLASS_NAME, "cf-turnstile")))
-            size = container.size
-            base_x = -(size['width'] / 2) + (size['width'] * 0.12)
-            rand_x = base_x + random.uniform(-5, 5)
-            rand_y = random.uniform(-5, 5)
+            try:
+                self.page.locator('.cf-turnstile').first.wait_for(state='attached', timeout=15000)
+            except Exception:
+                if self._turnstile_token_len() <= 20:
+                    logger.warning(f"⚠️ {self.masked} [{context}] 未找到 Turnstile 容器")
 
-            actions = ActionChains(self.driver)
-            actions.move_to_element(container)
-            actions.pause(random.uniform(0.5, 0.8))
-            actions.move_to_element_with_offset(container, rand_x, rand_y)
-            actions.click_and_hold()
-            actions.pause(random.uniform(0.1, 0.25))
-            actions.release()
-            actions.perform()
-            logger.info(f"🖱️ {self.masked} [{context}] Turnstile 偏移点击")
-
-            # 轮询 token
-            for _ in range(15):
-                token = self.driver.execute_script(
-                    'return document.querySelector("input[name=\'cf-turnstile-response\']").value;')
-                if token and len(token) > 20:
-                    logger.info(f"✅ {self.masked} [{context}] Turnstile 通过!")
-                    sleep_ms(1500 + random.random() * 1000)
-                    return True
-                sleep_ms(1000)
+            for rnd in range(3):
+                clicks = 0
+                # 每轮最多等 ~20 秒；Patchright 下通常几秒内自动通过
+                for tick in range(20):
+                    tl = self._turnstile_token_len()
+                    if tl > 20:
+                        logger.info(f"✅ {self.masked} [{context}] Turnstile 通过!")
+                        sleep_ms(1500 + random.random() * 1000)
+                        return True
+                    # 5 秒还没自动通过 → 可能是交互式复选框，点击（最多 2 次）
+                    if tick >= 5 and clicks < 2 and (tick - 5) % 6 == 0:
+                        if self._click_turnstile():
+                            clicks += 1
+                            logger.info(f"🖱️ {self.masked} [{context}] Turnstile 点击 (第 {clicks} 次)")
+                    sleep_ms(1000)
+                if rnd < 2:
+                    logger.warning(f"⚠️ {self.masked} [{context}] Turnstile 未通过，刷新页面重试 ({rnd + 1}/2)")
+                    self.page.reload(wait_until='domcontentloaded')
+                    sleep_ms(4000 + random.random() * 2000)
+                    # 刷新后表单被清空，重新填写
+                    self._human_type("input#email", self.user)
+                    sleep_ms(800)
+                    self._human_type("input#password", self.password)
+                    sleep_ms(800)
             logger.warning(f"⚠️ {self.masked} [{context}] Turnstile 超时")
             return False
         except Exception as e:
-            logger.error(f"❌ {self.masked} [{context}] Turnstile 失败: {e}")
+            logger.error(f"❌ {self.masked} [{context}] Turnstile 失败: {str(e)[:150]}")
             return False
 
     def _handle_altcha(self):
         """续期弹窗的 Altcha 验证 — checkbox click"""
+        sel = "xpath=//div[@class='altcha']//input[@type='checkbox' and @required]"
         try:
-            checkbox = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable(
-                    (By.XPATH, "//div[@class='altcha']//input[@type='checkbox' and @required]")))
+            checkbox = self.page.locator(sel).first
+            checkbox.wait_for(state='visible', timeout=10000)
             logger.info(f"✅ {self.masked} 找到 Altcha 复选框")
             checkbox.click()
             sleep_ms(8000 + random.random() * 2000)
-        except TimeoutException:
+        except Exception:
             logger.warning("⚠️ 未找到 Altcha 复选框 (可能不需要)")
+
+    def _expiry_text(self, timeout=15000):
+        el = self.page.locator(
+            "xpath=//div[contains(text(), 'Expiry')]/following-sibling::div").first
+        el.wait_for(state='attached', timeout=timeout)
+        return el.inner_text().strip()
+
+    def _login_diagnostics(self):
+        try:
+            url = self.page.url
+            q = url.split('?', 1)[1] if '?' in url else ''
+            alert = self._visible_text(".alert, .invalid-feedback, [role=alert]")
+            logger.info(
+                f"🔎 {self.masked} 登录诊断: url参数={q or '-'} | token长度={self._turnstile_token_len()} "
+                f"| 提示={alert[:120] or '-'}")
+        except Exception:
+            pass
 
     def process(self):
         """主续期流程"""
         logger.info(f"🚀 登录: {self.masked}")
-        self.driver.get("https://dashboard.katabump.com/auth/login")
+        self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=60000)
         sleep_ms(5000 + random.random() * 2000)
 
         # 填表
         logger.info(f"📝 {self.masked} 填写邮箱...")
-        if not human_type(self.driver, "input#email", self.user):
+        if not self._human_type("input#email", self.user):
             raise Exception("未找到邮箱输入框")
         sleep_ms(2000 + random.random() * 1000)
 
         logger.info(f"🔒 {self.masked} 填写密码...")
-        if not human_type(self.driver, "input#password", self.password):
+        if not self._human_type("input#password", self.password):
             raise Exception("未找到密码输入框")
         sleep_ms(2000 + random.random() * 1000)
 
         # Turnstile
-        self._handle_turnstile("Login")
+        ts_ok = self._handle_turnstile("Login")
+        if not ts_ok:
+            self._login_diagnostics()
+            raise Exception("登录失败 — Turnstile 未通过")
 
         # 登录
         logger.info(f"📤 {self.masked} 提交登录...")
-        self.driver.find_element(By.CSS_SELECTOR, 'button[type="submit"]').click()
-        human_delay()
+        self.page.locator('button[type="submit"]').first.click()
+        try:
+            self.page.wait_for_url(lambda u: "login" not in u, timeout=15000)
+        except Exception:
+            pass
+        sleep_ms(3000 + random.random() * 2000)
 
         # 检查是否还在登录页
-        if "login" in self.driver.current_url:
+        if "login" in self.page.url:
+            self._login_diagnostics()
             raise Exception("登录失败 — 仍在登录页")
 
         # 进入服务器详情
         logger.info(f"🎯 {self.masked} 进入服务器页...")
-        manage_btn = WebDriverWait(self.driver, 30).until(
-            EC.element_to_be_clickable((By.XPATH, "//a[contains(text(), 'See')]")))
-        self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", manage_btn)
+        manage_btn = self.page.locator("xpath=//a[contains(text(), 'See')]").first
+        manage_btn.wait_for(state='visible', timeout=30000)
+        manage_btn.scroll_into_view_if_needed()
         sleep_ms(1000 + random.random() * 1000)
-        self.driver.execute_script("arguments[0].click();", manage_btn)
-        human_delay()
+        manage_btn.evaluate("e => e.click()")
+        sleep_ms(7000 + random.random() * 5000)
 
         # 检查到期日
         logger.info(f"📅 {self.masked} 检查到期日...")
+        expiry_text = ""
         try:
-            expiry_el = WebDriverWait(self.driver, 15).until(
-                EC.presence_of_element_located(
-                    (By.XPATH, "//div[contains(text(), 'Expiry')]/following-sibling::div")))
-            expiry_text = expiry_el.text.strip()
+            expiry_text = self._expiry_text(15000)
             logger.info(f"⌛ {self.masked} 到期: {expiry_text}")
 
             today = datetime.now(timezone.utc).date()
@@ -249,18 +342,18 @@ class KataBumpRenew:
                     logger.warning(
                         f"⚠️ {self.masked} 已过期 {abs(days_diff)} 天: {expiry_text}，仍尝试 Renew")
         except Exception as e:
-            logger.warning(f"⚠️ 日期检查异常: {e}，继续续期")
+            logger.warning(f"⚠️ 日期检查异常: {str(e)[:120]}，继续续期")
 
         # 点击 Renew
         logger.info(f"🔄 {self.masked} 续期流程...")
         try:
-            renew_btn = WebDriverWait(self.driver, 15).until(
-                EC.element_to_be_clickable((By.XPATH, "//button[contains(text(), 'Renew')]")))
-            self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", renew_btn)
-            self.driver.execute_script("arguments[0].click();", renew_btn)
+            renew_btn = self.page.locator("xpath=//button[contains(text(), 'Renew')]").first
+            renew_btn.wait_for(state='visible', timeout=15000)
+            renew_btn.scroll_into_view_if_needed()
+            renew_btn.evaluate("e => e.click()")
             logger.info(f"📑 {self.masked} 打开 Renew 弹窗")
         except Exception as e:
-            raise Exception(f"无法打开 Renew 弹窗: {e}")
+            raise Exception(f"无法打开 Renew 弹窗: {str(e)[:100]}")
 
         sleep_ms(2000 + random.random() * 1000)
 
@@ -269,20 +362,20 @@ class KataBumpRenew:
 
         # 最终 Renew
         try:
-            confirm = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable(
-                    (By.XPATH, "//div[@id='renew-modal']//button[@type='submit' and contains(text(), 'Renew')]")))
-            self.driver.execute_script("arguments[0].click();", confirm)
+            confirm = self.page.locator(
+                "xpath=//div[@id='renew-modal']//button[@type='submit' and contains(text(), 'Renew')]").first
+            confirm.wait_for(state='visible', timeout=10000)
+            confirm.evaluate("e => e.click()")
         except Exception as e:
-            raise Exception(f"弹窗提交失败: {e}")
+            raise Exception(f"弹窗提交失败: {str(e)[:100]}")
 
         sleep_ms(7000 + random.random() * 2000)
 
         # 结果核验
         try:
-            alerts = self.driver.find_elements(By.CSS_SELECTOR, ".alert-danger")
-            if alerts and alerts[0].is_displayed():
-                msg = alerts[0].text.strip().replace('×', '')
+            msg = self._visible_text(".alert-danger")
+            if msg:
+                msg = msg.replace('×', '').strip()
                 # 平台窗口未开：不算失败，留给后续 cron（避免 Actions 误红）
                 if re.search(r"can'?t renew your server yet|will be able to as of", msg, re.I):
                     notice = (
@@ -293,32 +386,39 @@ class KataBumpRenew:
                     return True, notice
                 return False, f"⚠️ {self.masked}\n续期失败: {msg}"
 
-            final_el = self.driver.find_element(
-                By.XPATH, "//div[contains(text(), 'Expiry')]/following-sibling::div")
-            final = final_el.text.strip()
+            final = self._expiry_text(15000)
             logger.info(f"✅ {self.masked} 续期后到期: {final}")
             if final and final != expiry_text:
                 return True, f"✅ {self.masked}\n🎉 续期成功!\n📅 新到期: {final}"
             else:
                 return False, f"⚠️ {self.masked}\n时间未更新 ({final})"
         except Exception as e:
-            return False, f"❌ {self.masked}\n验证结果异常: {e}"
+            return False, f"❌ {self.masked}\n验证结果异常: {str(e)[:100]}"
+
+    def _save_failure_screenshot(self):
+        """失败时先截图再关闭浏览器（旧版在 except 里先 quit，导致截图永远不会生成）"""
+        self.screenshot_path = f"error-{self.user.split('@')[0]}.png"
+        try:
+            if self.session and self.session.alive() and self.page:
+                self.page.screenshot(path=self.screenshot_path, full_page=False)
+                logger.info(f"📸 {self.masked} 已保存失败截图 {self.screenshot_path}")
+        except Exception as e:
+            logger.warning(f"⚠️ 截图失败: {str(e)[:100]}")
 
     def run(self):
         max_retries = 3
         last_error = ""
         for attempt in range(max_retries):
             try:
-                if not self.driver:
+                if not self.session or not self.session.alive():
+                    self.close_driver()
                     self.setup_driver()
                 if attempt > 0:
                     logger.info(f"🔄 {self.masked} 第 {attempt+1} 次尝试...")
-                    # 关闭旧 driver，重新创建
-                    try: self.driver.quit()
-                    except: pass
-                    self.driver = None
+                    # 关闭旧浏览器，重新创建
+                    self.close_driver()
                     self.setup_driver()
-                    self.driver.get("https://dashboard.katabump.com/auth/login")
+                    self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=60000)
                     sleep_ms(5000 + random.random() * 3000)
                 success, msg = self.process()
                 if success:
@@ -330,17 +430,18 @@ class KataBumpRenew:
                     break
             except Exception as e:
                 last_error = str(e)[:80]
-                logger.error(f"❌ {self.masked} 第 {attempt+1} 次: {e}")
-                if self.driver:
-                    try: self.driver.quit()
-                    except: pass
-                    self.driver = None
+                logger.error(f"❌ {self.masked} 第 {attempt+1} 次: {str(e)[:200]}")
                 if attempt < max_retries - 1:
+                    self.close_driver()
                     sleep_ms(5000 + random.random() * 5000)
+                else:
+                    # 最后一次失败：保留浏览器，先截图
+                    self._save_failure_screenshot()
+                    self.close_driver()
 
-        self.screenshot_path = f"error-{self.user.split('@')[0]}.png"
-        if self.driver:
-            self.driver.save_screenshot(self.screenshot_path)
+        if not self.screenshot_path:
+            self._save_failure_screenshot()
+        self.close_driver()
         return False, f"❌ {self.masked}\n{max_retries} 次尝试均失败\n{last_error}"
 
 
@@ -389,25 +490,25 @@ def main():
     results = []
     success_count = 0
 
-    for i, acc in enumerate(accounts):
-        logger.info(f"\n{'='*30}\n📋 第 {i+1}/{len(accounts)} 个账号")
-        bot = KataBumpRenew(acc['user'], acc['pass'])
-        success, msg = bot.run()
-        results.append({'msg': msg, 'ok': success})
-        if success:
-            success_count += 1
-
-        if bot.driver:
+    with sync_playwright() as pw:
+        for i, acc in enumerate(accounts):
+            logger.info(f"\n{'='*30}\n📋 第 {i+1}/{len(accounts)} 个账号")
+            bot = KataBumpRenew(pw, acc['user'], acc['pass'])
             try:
-                bot.driver.quit()
-            except:
-                pass
-            bot.driver = None
+                success, msg = bot.run()
+            except Exception as e:
+                success, msg = False, f"❌ {bot.masked}\n脚本异常: {str(e)[:100]}"
+                bot.close_driver()
+            results.append({'msg': msg, 'ok': success})
+            if success:
+                success_count += 1
 
-        if i < len(accounts) - 1:
-            wait = 10000 + random.random() * 5000
-            logger.info(f"⏳ 等待 {wait/1000:.0f}s...")
-            sleep_ms(wait)
+            bot.close_driver()
+
+            if i < len(accounts) - 1:
+                wait = 10000 + random.random() * 5000
+                logger.info(f"⏳ 等待 {wait/1000:.0f}s...")
+                sleep_ms(wait)
 
     # 汇总：窗口未开视为跳过，只有硬失败才让 Actions 变红
     skipped = sum(1 for r in results if r['ok'] and ("暂不可续" in r['msg'] or "未到续期日" in r['msg']))

@@ -1,28 +1,40 @@
 #!/usr/bin/env python3
 """
-KataBump 自动续期脚本 (基于 Patchright)
+KataBump 自动续期脚本 (基于 Camoufox)
 
-参考: peiqzh/Auto-Renew-Katabump + liveqte/Auto-Renew-Katabump + vtew/katabump
-核心: Patchright (修补版 Playwright) 有头模式 + Xvfb 绕过登录页 Turnstile + Altcha 弹窗验证
-
-2026-12-19 修复说明:
-- 2026-12-18 起 undetected-chromedriver 打开登录页时 Turnstile 直接显示
-  "Verification failed"，偏移点击后也拿不到 token（多家同类项目同期失败）。
-  改用 Patchright 启动 Chromium，Turnstile 会自动通过（无需点击）。
-- 失败时先截图再关闭浏览器，保证 error-*.png 能被上传。
+2026-12-22 修复说明:
+- Patchright + 自带 Chromium 在 GitHub Actions (Azure IP + Xvfb/Linux) 上
+  登录页 Turnstile 拿不到 token（换代理出口、换 Chrome channel、加 WebGL 伪装均无效）。
+- 改用 Camoufox (Firefox 反检测分支) 在 GitHub Actions 上实测：直连即可通过
+  Turnstile（token 长度 666，点击 1-2 次），无需代理、无需 token 中继。
 
 流程:
-1. Patchright Chromium (HEADLESS=false + Xvfb) → 打开登录页
-2. 填表 → 等待 Turnstile token（必要时点击验证框 / 刷新重试）→ 提交登录
+1. Camoufox (HEADLESS=false + Xvfb) → 打开登录页
+2. 填表 → 等待 Turnstile token（必要时点击复选框）→ 提交登录
 3. 点击 See → 检查到期日 → Renew → Altcha checkbox → 提交
 4. TG 通知结果
+
+环境变量:
+  ACCOUNTS / USERS_JSON  账号（JSON 或 user:pass,user:pass）
+  HTTP_PROXY             可选代理（传给 Camoufox launch）
+  TG_BOT_TOKEN / TG_CHAT_ID
+  HEADLESS               false(默认) / true
+  FORCE_RENEW            1=忽略剩余天数限制，总是尝试续期（测试用）
 """
 
 import os, sys, time, logging, random, re, json
 from datetime import datetime, timezone, timedelta
 
 import requests
-from patchright.sync_api import sync_playwright
+
+try:
+    from camoufox.sync_api import Camoufox
+except Exception:
+    try:
+        from camoucat.sync_api import Camoucat as Camoufox
+    except Exception as _e:
+        Camoufox = None
+        _CAMOUFOX_IMPORT_ERR = _e
 
 # ===================== 配置 =====================
 HEADLESS = os.getenv('HEADLESS', 'false').lower() == 'true'
@@ -30,6 +42,7 @@ ACCOUNTS_ENV = os.getenv('ACCOUNTS', os.getenv('USERS_JSON', ''))
 PROXY_SERVER = os.getenv('HTTP_PROXY', '')
 TG_BOT_TOKEN = os.getenv('TG_BOT_TOKEN', os.getenv('BOT_TOKEN', ''))
 TG_CHAT_ID = os.getenv('TG_CHAT_ID', os.getenv('CHAT_ID', ''))
+FORCE_RENEW = os.getenv('FORCE_RENEW', '') == '1'
 LOGIN_URL = "https://dashboard.katabump.com/auth/login"
 TURNSTILE_INPUT = 'input[name="cf-turnstile-response"]'
 
@@ -52,51 +65,48 @@ def mask_email(email):
 
 
 class BrowserSession:
-    """一个账号一次尝试对应一个浏览器实例"""
+    """一个账号一次尝试对应一个 Camoufox 实例"""
 
-    def __init__(self, pw):
-        self.pw = pw
+    def __init__(self):
+        self.cm = None
         self.browser = None
         self.context = None
         self.page = None
 
     def start(self):
-        kwargs = dict(headless=HEADLESS)
+        if Camoufox is None:
+            err = globals().get('_CAMOUFOX_IMPORT_ERR', '')
+            raise Exception(f"Camoufox 未安装: {err}")
+        kwargs = {'headless': HEADLESS}
         if PROXY_SERVER:
             kwargs['proxy'] = {'server': PROXY_SERVER}
-        # 可选：指定更新的 Chrome for Testing（CHROMIUM_PATH），否则用 Patchright 自带 Chromium
-        exe = os.getenv('CHROMIUM_PATH', '')
-        if exe and os.path.exists(exe):
-            kwargs['executable_path'] = exe
-        try:
-            self.browser = self.pw.chromium.launch(**kwargs)
-            try:
-                logger.info(f"🧭 浏览器版本: {self.browser.version}")
-            except Exception:
-                pass
-        except Exception as e:
-            # 没装 patchright 自带 Chromium 时退回系统 Chrome
-            logger.warning(f"⚠️ 启动自带 Chromium 失败，改用系统 Chrome: {str(e)[:120]}")
-            self.browser = self.pw.chromium.launch(channel='chrome', **kwargs)
-        self.context = self.browser.new_context(viewport={'width': 1280, 'height': 720})
+        self.cm = Camoufox(**kwargs)
+        self.browser = self.cm.__enter__()
+        if hasattr(self.browser, 'new_context'):
+            self.context = self.browser.new_context()
+        else:
+            self.context = self.browser
         self.page = self.context.new_page()
         self.page.set_default_timeout(30000)
+        logger.info("🧭 浏览器: Camoufox 已启动")
         return self
 
     def alive(self):
         try:
-            return self.browser is not None and self.browser.is_connected()
+            if self.browser is not None and hasattr(self.browser, 'is_connected'):
+                return self.browser.is_connected()
+            return self.page is not None
         except Exception:
             return False
 
     def close(self):
-        for obj in (self.context, self.browser):
+        cm = self.cm
+        self.cm = self.browser = self.context = self.page = None
+        if cm is not None:
             try:
-                if obj:
-                    obj.close()
+                cm.__exit__(None, None, None)
             except Exception:
                 pass
-        self.browser = self.context = self.page = None
 
 
 # ===================== TG 通知 =====================
@@ -108,10 +118,11 @@ def send_tg(text, photo_path=None):
     full = f"🔄 KataBump 续期通知\n\n时间: {ts}\n\n{text}"
     try:
         if photo_path and os.path.exists(photo_path):
-            requests.post(
-                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
-                data={"chat_id": TG_CHAT_ID, "caption": full},
-                files={'photo': open(photo_path, 'rb')}, timeout=20)
+            with open(photo_path, 'rb') as fh:
+                requests.post(
+                    f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+                    data={"chat_id": TG_CHAT_ID, "caption": full},
+                    files={'photo': fh}, timeout=20)
         else:
             requests.post(
                 f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
@@ -122,8 +133,7 @@ def send_tg(text, photo_path=None):
 
 # ===================== 核心 =====================
 class KataBumpRenew:
-    def __init__(self, pw, user, password):
-        self.pw = pw
+    def __init__(self, user, password):
         self.user = user
         self.password = password
         self.masked = mask_email(user)
@@ -135,8 +145,8 @@ class KataBumpRenew:
         return self.session.page if self.session else None
 
     def setup_driver(self):
-        logger.info("🛠️ 浏览器初始化 - Patchright Chromium")
-        self.session = BrowserSession(self.pw).start()
+        logger.info("🛠️ 浏览器初始化 - Camoufox")
+        self.session = BrowserSession().start()
 
     def close_driver(self):
         if self.session:
@@ -204,31 +214,7 @@ class KataBumpRenew:
         self.page.mouse.move(x, y, steps=6)
         sleep_ms(random.randint(80, 200))
         self.page.mouse.click(x, y)
-        if os.getenv('TS_DEBUG') == '1':
-            self._ts_debug_after_click(x, y)
         return True
-
-    def _ts_debug_after_click(self, x, y):
-        """诊断：点击后截图 + 记录点击处元素 / iframe / frame 信息（不记录任何账号信息）"""
-        try:
-            sleep_ms(2500)
-            info = self.page.evaluate(
-                """([x, y]) => {
-                  const e = document.elementFromPoint(x, y);
-                  const fr = [...document.querySelectorAll('iframe')].map(f => { const b = f.getBoundingClientRect();
-                    return {tag: f.tagName, src: (f.getAttribute('src') || '').slice(0, 60), title: f.title, x: b.x, y: b.y, w: b.width, h: b.height}; });
-                  const c = document.querySelector('.cf-turnstile');
-                  return {at: e ? (e.tagName + '.' + (e.className || '') + '#' + (e.id || '')) : null,
-                          iframes: fr, containerHTML: c ? c.innerHTML.slice(0, 200) : null,
-                          active: document.activeElement ? document.activeElement.tagName : null,
-                          dpr: window.devicePixelRatio, inner: [window.innerWidth, window.innerHeight], outer: [window.outerWidth, window.outerHeight]};
-                }""", [x, y])
-            frames = [f.url[:70] for f in self.page.frames]
-            logger.info(f"🧪 点击后诊断 click=({x:.0f},{y:.0f}) info={json.dumps(info, ensure_ascii=False)[:600]} frames={frames}")
-            self._dbg_n = getattr(self, '_dbg_n', 0) + 1
-            self.page.screenshot(path=f"error-debug-click{self._dbg_n}.png")
-        except Exception as e:
-            logger.warning(f"诊断失败: {str(e)[:150]}")
 
     def _handle_turnstile(self, context=""):
         """Cloudflare Turnstile — 先等自动通过，不行再点击，失败则刷新重试"""
@@ -241,15 +227,13 @@ class KataBumpRenew:
 
             for rnd in range(3):
                 clicks = 0
-                # 每轮最多等 ~20 秒；Patchright 下通常几秒内自动通过
                 for tick in range(20):
                     tl = self._turnstile_token_len()
                     if tl > 20:
                         logger.info(f"✅ {self.masked} [{context}] Turnstile 通过!")
                         sleep_ms(1500 + random.random() * 1000)
                         return True
-                    # 5 秒还没自动通过 → 可能是交互式复选框，点击（最多 2 次）
-                    if tick >= 5 and clicks < 2 and (tick - 5) % 6 == 0:
+                    if tick >= 4 and clicks < 3 and (tick - 4) % 4 == 0:
                         if self._click_turnstile():
                             clicks += 1
                             logger.info(f"🖱️ {self.masked} [{context}] Turnstile 点击 (第 {clicks} 次)")
@@ -258,7 +242,6 @@ class KataBumpRenew:
                     logger.warning(f"⚠️ {self.masked} [{context}] Turnstile 未通过，刷新页面重试 ({rnd + 1}/2)")
                     self.page.reload(wait_until='domcontentloaded')
                     sleep_ms(4000 + random.random() * 2000)
-                    # 刷新后表单被清空，重新填写
                     self._human_type("input#email", self.user)
                     sleep_ms(800)
                     self._human_type("input#password", self.password)
@@ -302,26 +285,23 @@ class KataBumpRenew:
         """主续期流程"""
         logger.info(f"🚀 登录: {self.masked}")
         self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=60000)
-        sleep_ms(5000 + random.random() * 2000)
+        sleep_ms(4000 + random.random() * 2000)
 
-        # 填表
         logger.info(f"📝 {self.masked} 填写邮箱...")
         if not self._human_type("input#email", self.user):
             raise Exception("未找到邮箱输入框")
-        sleep_ms(2000 + random.random() * 1000)
+        sleep_ms(1500 + random.random() * 1000)
 
         logger.info(f"🔒 {self.masked} 填写密码...")
         if not self._human_type("input#password", self.password):
             raise Exception("未找到密码输入框")
-        sleep_ms(2000 + random.random() * 1000)
+        sleep_ms(1500 + random.random() * 1000)
 
-        # Turnstile
         ts_ok = self._handle_turnstile("Login")
         if not ts_ok:
             self._login_diagnostics()
             raise Exception("登录失败 — Turnstile 未通过")
 
-        # 登录
         logger.info(f"📤 {self.masked} 提交登录...")
         self.page.locator('button[type="submit"]').first.click()
         try:
@@ -330,12 +310,11 @@ class KataBumpRenew:
             pass
         sleep_ms(3000 + random.random() * 2000)
 
-        # 检查是否还在登录页
         if "login" in self.page.url:
             self._login_diagnostics()
             raise Exception("登录失败 — 仍在登录页")
+        logger.info(f"🔓 {self.masked} 登录成功")
 
-        # 进入服务器详情
         logger.info(f"🎯 {self.masked} 进入服务器页...")
         manage_btn = self.page.locator("xpath=//a[contains(text(), 'See')]").first
         manage_btn.wait_for(state='visible', timeout=30000)
@@ -344,7 +323,6 @@ class KataBumpRenew:
         manage_btn.evaluate("e => e.click()")
         sleep_ms(7000 + random.random() * 5000)
 
-        # 检查到期日
         logger.info(f"📅 {self.masked} 检查到期日...")
         expiry_text = ""
         try:
@@ -361,8 +339,7 @@ class KataBumpRenew:
                 except ValueError:
                     continue
 
-            if expiry_date:
-                # 平台可续窗口按 UTC 日切（北京清晨常仍算 UTC 前一天）
+            if expiry_date and not FORCE_RENEW:
                 days_diff = (expiry_date - today).days
                 if days_diff > 1:
                     notice = (
@@ -372,13 +349,13 @@ class KataBumpRenew:
                     logger.info(f"ℹ️ {notice}")
                     return True, notice
                 elif days_diff < 0:
-                    # 过期后面板常仍显示 “You can still renew it.”，不要直接放弃
                     logger.warning(
                         f"⚠️ {self.masked} 已过期 {abs(days_diff)} 天: {expiry_text}，仍尝试 Renew")
+            elif FORCE_RENEW:
+                logger.info(f"🧪 FORCE_RENEW=1，忽略剩余天数，直接尝试续期")
         except Exception as e:
             logger.warning(f"⚠️ 日期检查异常: {str(e)[:120]}，继续续期")
 
-        # 点击 Renew
         logger.info(f"🔄 {self.masked} 续期流程...")
         try:
             renew_btn = self.page.locator("xpath=//button[contains(text(), 'Renew')]").first
@@ -390,11 +367,8 @@ class KataBumpRenew:
             raise Exception(f"无法打开 Renew 弹窗: {str(e)[:100]}")
 
         sleep_ms(2000 + random.random() * 1000)
-
-        # Altcha
         self._handle_altcha()
 
-        # 最终 Renew
         try:
             confirm = self.page.locator(
                 "xpath=//div[@id='renew-modal']//button[@type='submit' and contains(text(), 'Renew')]").first
@@ -405,12 +379,10 @@ class KataBumpRenew:
 
         sleep_ms(7000 + random.random() * 2000)
 
-        # 结果核验
         try:
             msg = self._visible_text(".alert-danger")
             if msg:
                 msg = msg.replace('×', '').strip()
-                # 平台窗口未开：不算失败，留给后续 cron（避免 Actions 误红）
                 if re.search(r"can'?t renew your server yet|will be able to as of", msg, re.I):
                     notice = (
                         f"⏳ {self.masked}\n平台暂不可续（窗口未开）\n"
@@ -430,7 +402,6 @@ class KataBumpRenew:
             return False, f"❌ {self.masked}\n验证结果异常: {str(e)[:100]}"
 
     def _save_failure_screenshot(self):
-        """失败时先截图再关闭浏览器（旧版在 except 里先 quit，导致截图永远不会生成）"""
         self.screenshot_path = f"error-{self.user.split('@')[0]}.png"
         try:
             if self.session and self.session.alive() and self.page:
@@ -448,28 +419,23 @@ class KataBumpRenew:
                     self.close_driver()
                     self.setup_driver()
                 if attempt > 0:
-                    logger.info(f"🔄 {self.masked} 第 {attempt+1} 次尝试...")
-                    # 关闭旧浏览器，重新创建
+                    logger.info(f"🔄 {self.masked} 第 {attempt + 1} 次尝试...")
                     self.close_driver()
                     self.setup_driver()
-                    self.page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=60000)
-                    sleep_ms(5000 + random.random() * 3000)
                 success, msg = self.process()
                 if success:
                     return True, msg
                 last_error = msg
-                # 业务拒绝（窗口未开/真失败）不必空转重试登录
                 if ("续期失败" in msg or "已过期" in msg
                         or "暂不可续" in msg or "can't renew" in msg.lower()):
                     break
             except Exception as e:
                 last_error = str(e)[:80]
-                logger.error(f"❌ {self.masked} 第 {attempt+1} 次: {str(e)[:200]}")
+                logger.error(f"❌ {self.masked} 第 {attempt + 1} 次: {str(e)[:200]}")
                 if attempt < max_retries - 1:
                     self.close_driver()
                     sleep_ms(5000 + random.random() * 5000)
                 else:
-                    # 最后一次失败：保留浏览器，先截图
                     self._save_failure_screenshot()
                     self.close_driver()
 
@@ -481,12 +447,10 @@ class KataBumpRenew:
 
 # ===================== 多账号 =====================
 def load_accounts():
-    """解析账号: 格式 user:pass,user:pass 或 JSON"""
     accounts = []
     if not ACCOUNTS_ENV:
         return accounts
 
-    # 尝试 JSON 格式
     try:
         users = json.loads(ACCOUNTS_ENV)
         if isinstance(users, list):
@@ -499,7 +463,6 @@ def load_accounts():
     except:
         pass
 
-    # user:pass,user:pass 格式
     for a in re.split(r'[,;\n]', ACCOUNTS_ENV):
         a = a.strip()
         if ':' in a:
@@ -511,7 +474,7 @@ def load_accounts():
 
 def main():
     logger.info("=" * 50)
-    logger.info("🚀 KataBump 自动续期启动！")
+    logger.info("🚀 KataBump 自动续期启动！(Camoufox)")
     logger.info("=" * 50)
 
     accounts = load_accounts()
@@ -524,27 +487,25 @@ def main():
     results = []
     success_count = 0
 
-    with sync_playwright() as pw:
-        for i, acc in enumerate(accounts):
-            logger.info(f"\n{'='*30}\n📋 第 {i+1}/{len(accounts)} 个账号")
-            bot = KataBumpRenew(pw, acc['user'], acc['pass'])
-            try:
-                success, msg = bot.run()
-            except Exception as e:
-                success, msg = False, f"❌ {bot.masked}\n脚本异常: {str(e)[:100]}"
-                bot.close_driver()
-            results.append({'msg': msg, 'ok': success})
-            if success:
-                success_count += 1
-
+    for i, acc in enumerate(accounts):
+        logger.info(f"\n{'=' * 30}\n📋 第 {i + 1}/{len(accounts)} 个账号")
+        bot = KataBumpRenew(acc['user'], acc['pass'])
+        try:
+            success, msg = bot.run()
+        except Exception as e:
+            success, msg = False, f"❌ {bot.masked}\n脚本异常: {str(e)[:100]}"
             bot.close_driver()
+        results.append({'msg': msg, 'ok': success})
+        if success:
+            success_count += 1
 
-            if i < len(accounts) - 1:
-                wait = 10000 + random.random() * 5000
-                logger.info(f"⏳ 等待 {wait/1000:.0f}s...")
-                sleep_ms(wait)
+        bot.close_driver()
 
-    # 汇总：窗口未开视为跳过，只有硬失败才让 Actions 变红
+        if i < len(accounts) - 1:
+            wait = 10000 + random.random() * 5000
+            logger.info(f"⏳ 等待 {wait / 1000:.0f}s...")
+            sleep_ms(wait)
+
     skipped = sum(1 for r in results if r['ok'] and ("暂不可续" in r['msg'] or "未到续期日" in r['msg']))
     renewed = success_count - skipped
     failed = len(accounts) - success_count

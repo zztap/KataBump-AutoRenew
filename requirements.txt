@@ -1,3 +1,2 @@
-patchright
+camoufox[geoip]
 requests
-python-dotenv

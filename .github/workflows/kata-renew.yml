@@ -13,7 +13,7 @@ on:
 jobs:
   renew:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     env:
       ACCOUNTS: ${{ secrets.ACCOUNTS }}
@@ -24,17 +24,20 @@ jobs:
       - name: 📥 Checkout
         uses: actions/checkout@v4
 
-      - name: 🟢 Setup Node.js
-        uses: actions/setup-node@v4
+      - name: 🐍 Setup Python
+        uses: actions/setup-python@v5
         with:
-          node-version: '22'
+          python-version: '3.11'
 
-      - name: 📦 Install dependencies
+      - name: 📦 Install deps (Xvfb + Camoufox)
         run: |
-          npm install --no-audit --no-fund
-          npx patchright install --with-deps chromium
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb
+          for p in xvfb libgtk-3-0 libgtk-3-0t64 libdbus-glib-1-2 libasound2 libasound2t64 libx11-xcb1 libxtst6 libxrandr2 libxcomposite1 libxdamage1 libxfixes3 libxss1 libxt6 libxext6 libxrender1 libxcb1 libxcb-shm0 libxcb-xfixes0 libxcb-render0 libxcb-shape0 libpci3 libegl1 libgl1 libgbm1 libatk1.0-0 libatk1.0-0t64 libatk-bridge2.0-0 libatk-bridge2.0-0t64 fonts-liberation fonts-noto-color-emoji; do
+            sudo apt-get install -y -qq "$p" >/dev/null 2>&1 || true
+          done
+          python -m pip install --quiet --upgrade "camoufox[geoip]" requests
+          python -m camoufox fetch
+          python -c "import camoufox; print('camoufox ready')"
 
       - name: ⏳ Random delay
         run: sleep $((RANDOM % 60))
@@ -42,7 +45,7 @@ jobs:
       - name: 🚀 Run Renew
         env:
           HEADLESS: 'false'
-        run: xvfb-run -a node renew_katabump.mjs
+        run: xvfb-run -a -s "-screen 0 1366x900x24" python renew_katabump.py
 
       - name: 📸 Upload screenshots
         if: always()
